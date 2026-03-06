@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>運動紀錄異常檢查面板</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- React & ReactDOM -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  
+  <!-- Babel -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- PapaParse for CSV parsing -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+  
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f3f4f6; }
+    .loader { border-top-color: #3b82f6; -webkit-animation: spinner 1.5s linear infinite; animation: spinner 1.5s linear infinite; }
+    @keyframes spinner { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo } = React;
+
+    // Google Sheet 的 CSV 匯出連結
+    const SHEET_URL = 'https://docs.google.com/spreadsheets/d/1DNNnnqJhlDD2jhF3TLNUZt3Syfi7kzCIgGXH342FlWw/gviz/tq?tqx=out:csv&sheet=log';
+    const MAPPING_SHEET_URL = 'https://docs.google.com/spreadsheets/d/1DNNnnqJhlDD2jhF3TLNUZt3Syfi7kzCIgGXH342FlWw/gviz/tq?tqx=out:csv&sheet=暱稱id';
+    // 新增：積分紀錄總表(第二季) 分頁的 CSV 匯出連結
+    const POINTS_SHEET_URL = `https://docs.google.com/spreadsheets/d/1DNNnnqJhlDD2jhF3TLNUZt3Syfi7kzCIgGXH342FlWw/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent('積分紀錄總表(第二季)')}`;
+
+    // 判斷邏輯
+    function checkAbnormal(sport, distance, time) {
+      if (!sport) return { isTooFast: false, reason: "" };
+      let isTooFast = false;
+      let reason = "";
+      const s = sport.trim();
+
+      if (s.includes('跑')) {
+        const suggestedTime = distance * 5;
+        if ((distance > 10 && time < 20) || time < suggestedTime) {
+          isTooFast = true;
+          reason = `過快: 耗時低於合理建議 (${suggestedTime.toFixed(1)} 分)`;
+        }
+      } else if (s.includes('腳踏車') || s.includes('自行車') || s.includes('單車')) {
+        const suggestedTime = distance * 2;
+        if ((distance > 20 && time < 10) || time < suggestedTime) {
+          isTooFast = true;
+          reason = `過快: 耗時低於合理建議 (${suggestedTime.toFixed(1)} 分)`;
+        }
+      } else if (s.includes('游') || s.includes('水')) {
+        const suggestedTime = distance * (5 / 0.15);
+        if ((distance > 1 && time < 20) || time < suggestedTime) {
+          isTooFast = true;
+          reason = `過快: 耗時低於合理建議 (${suggestedTime.toFixed(1)} 分)`;
+        }
+      } else if (s.includes('健走') || s.includes('走') || s.includes('步')) {
+        const suggestedTime = distance * 10;
+        if ((distance > 5 && time < 30) || time < suggestedTime) {
+          isTooFast = true;
+          reason = `過快: 耗時低於合理建議 (${suggestedTime.toFixed(1)} 分)`;
+        }
+      }
+
+      return { isTooFast, reason };
+    }
+
+    // 萃取數字 (防呆處理)
+    function extractNumber(str) {
+      if (!str) return 0;
+      const num = parseFloat(String(str).replace(/[^\d.]/g, ''));
+      return isNaN(num) ? 0 : num;
+    }
+
+    // 新增：根據運動項目取得對應顏色的 Tailwind class
+    function getSportColorClass(sport) {
+      if (!sport) return "bg-gray-100 text-gray-800";
+      const s = sport.trim();
+      if (s.includes('跑')) return "bg-green-100 text-green-800";
+      if (s.includes('腳踏車') || s.includes('自行車') || s.includes('單車')) return "bg-purple-100 text-purple-800";
+      if (s.includes('游') || s.includes('水')) return "bg-blue-100 text-blue-800";
+      if (s.includes('健走') || s.includes('走') || s.includes('步')) return "bg-orange-100 text-orange-800";
+      return "bg-gray-100 text-gray-800";
+    }
+
+    function App() {
+      // 新增：分頁狀態
+      const [activeTab, setActiveTab] = useState('analysis'); // 'analysis' 或 'points'
+
+      // 原有分析面板狀態
+      const [records, setRecords] = useState([]);
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState(null);
+      const [filter, setFilter] = useState('all'); 
+      const [searchTerm, setSearchTerm] = useState('');
+      const [sportFilter, setSportFilter] = useState('all');
+      const [sortConfig, setSortConfig] = useState({ key: null, direction: 'ascending' });
+
+      // 新增：積分紀錄狀態
+      const [pointsHeaders, setPointsHeaders] = useState([]);
+      const [pointsData, setPointsData] = useState([]);
+
+      // 提取所有運動項目選項
+      const sportOptions = useMemo(() => {
+        const sports = new Set(records.map(r => r.sport).filter(Boolean));
+        return Array.from(sports);
+      }, [records]);
+
+      // 處理排序點擊
+      const requestSort = (key) => {
+        let direction = 'ascending';
+        if (sortConfig.key === key && sortConfig.direction === 'ascending') {
+          direction = 'descending';
+        }
+        setSortConfig({ key, direction });
+      };
+
+      // 獲取排序圖示
+      const getSortIndicator = (key) => {
+        if (sortConfig.key === key) {
+          return sortConfig.direction === 'ascending' ? ' ↑' : ' ↓';
+        }
+        return '';
+      };
+
+      const fetchData = async () => {
+        setLoading(true);
+        setError(null);
+        try {
+          // 同時抓取三個分頁
+          const [logResponse, mapResponse, pointsResponse] = await Promise.all([
+            fetch(SHEET_URL),
+            fetch(MAPPING_SHEET_URL),
+            fetch(POINTS_SHEET_URL)
+          ]);
+          
+          if (!logResponse.ok || !mapResponse.ok || !pointsResponse.ok) {
+             throw new Error("無法讀取資料。請確認 Google 表單的權限是否已設為「知道連結的使用者皆可查看」。");
+          }
+          const csvText = await logResponse.text();
+          const mapCsvText = await mapResponse.text();
+          const pointsCsvText = await pointsResponse.text();
+          
+          if(csvText.includes('<!DOCTYPE html>') || mapCsvText.includes('<!DOCTYPE html>') || pointsCsvText.includes('<!DOCTYPE html>')) {
+             throw new Error("存取被拒絕！請確保 Google 表單已設定為「知道連結的使用者皆可查看」。");
+          }
+
+          // 1. 解析積分總表
+          Papa.parse(pointsCsvText, {
+            complete: (results) => {
+              const data = results.data;
+              if (data.length > 0) {
+                // 找出所有列中最寬的有效資料邊界，避免第一列有合併儲存格導致資料被截斷
+                let maxColIndex = 0;
+                data.forEach(row => {
+                  for (let i = row.length - 1; i >= 0; i--) {
+                    if (row[i] && String(row[i]).trim() !== '') {
+                      maxColIndex = Math.max(maxColIndex, i);
+                      break;
+                    }
+                  }
+                });
+                
+                let headers = data[0].slice(0, maxColIndex + 1);
+                
+                const parsedPoints = data.slice(1)
+                  .filter(row => row.some(cell => cell && String(cell).trim() !== '')) // 過濾全空白行
+                  .map(row => {
+                    // 確保每一行都補齊到最大寬度，避免跑版
+                    let newRow = row.slice(0, maxColIndex + 1);
+                    while (newRow.length < maxColIndex + 1) newRow.push("");
+                    return newRow;
+                  });
+                  
+                setPointsHeaders(headers);
+                setPointsData(parsedPoints);
+              }
+            }
+          });
+
+          // 2. 解析暱稱對應表
+          const idMap = {};
+          Papa.parse(mapCsvText, {
+            complete: (results) => {
+              const data = results.data;
+              if (data.length > 1) {
+                const headers = data[0];
+                let idColIdx = headers.findIndex(h => /id/i.test(h));
+                let nameColIdx = headers.findIndex(h => /姓名|名稱|暱稱|name/i.test(h));
+                if (idColIdx === -1) idColIdx = 0;
+                if (nameColIdx === -1) nameColIdx = 1;
+
+                for (let i = 1; i < data.length; i++) {
+                  const row = data[i];
+                  if (row && row.length > idColIdx && row[idColIdx]) {
+                    idMap[String(row[idColIdx]).trim()] = String(row[nameColIdx] || '').trim();
+                  }
+                }
+              }
+            }
+          });
+
+          // 3. 解析主表
+          Papa.parse(csvText, {
+            complete: (results) => {
+              const data = results.data;
+              if (data.length < 2) {
+                setRecords([]);
+                setLoading(false);
+                return;
+              }
+
+              const headers = data[0];
+              // 智慧欄位對應
+              let dateIdx = headers.findIndex(h => /日期|時間戳記/i.test(h));
+              let nIdx = headers.findIndex(h => /id|名|user|member/i.test(h));
+              let sIdx = headers.findIndex(h => /項目|運動|sport/i.test(h));
+              let dIdx = headers.findIndex(h => /距離|km/i.test(h));
+              let upIdx = headers.findIndex(h => /上傳/i.test(h));
+              
+              let tIdx = headers.findIndex(h => /運動時間|耗時/i.test(h));
+              if (tIdx === -1) {
+                tIdx = headers.findIndex(h => /時間|分/i.test(h) && !/上傳/i.test(h));
+              }
+
+              if (dateIdx === -1) dateIdx = 0;
+              if (nIdx === -1) nIdx = 1;
+              if (sIdx === -1) sIdx = 2;
+              if (dIdx === -1) dIdx = 3;
+              if (upIdx === -1) upIdx = 4;
+              if (tIdx === -1) tIdx = 5;
+
+              const parsedRecords = data.slice(1).map((row, index) => {
+                if (row.length < 4 || (!row[nIdx] && !row[sIdx])) return null;
+
+                const updateDate = row[dateIdx] || '';
+                const name = row[nIdx] ? String(row[nIdx]).trim() : '未知';
+                const realName = idMap[name] || '-';
+                const sport = row[sIdx] || '';
+                const distanceRaw = row[dIdx] || '';
+                const uploadTime = row[upIdx] || '';
+                const timeRaw = row[tIdx] || '';
+
+                const distance = extractNumber(distanceRaw);
+                const time = extractNumber(timeRaw);
+
+                const { isTooFast, reason } = checkAbnormal(sport, distance, time);
+
+                return {
+                  id: index,
+                  updateDate,
+                  name,
+                  realName,
+                  sport,
+                  distanceRaw,
+                  distance,
+                  uploadTime,
+                  timeRaw,
+                  time,
+                  isTooFast,
+                  reason
+                };
+              }).filter(Boolean);
+
+              setRecords(parsedRecords);
+              setLoading(false);
+            },
+            error: (err) => {
+              setError("CSV 解析失敗: " + err.message);
+              setLoading(false);
+            }
+          });
+        } catch (err) {
+          setError(err.message);
+          setLoading(false);
+        }
+      };
+
+      useEffect(() => {
+        fetchData();
+      }, []);
+
+      const filteredRecords = useMemo(() => {
+        let result = [...records];
+        
+        if (filter === 'abnormal') result = result.filter(r => r.isTooFast);
+        if (filter === 'normal') result = result.filter(r => !r.isTooFast);
+        
+        if (searchTerm) {
+          const term = searchTerm.toLowerCase();
+          result = result.filter(r => 
+            r.name.toLowerCase().includes(term) || 
+            r.realName.toLowerCase().includes(term)
+          );
+        }
+        
+        if (sportFilter !== 'all') {
+          result = result.filter(r => r.sport === sportFilter);
+        }
+
+        if (sortConfig.key) {
+          result.sort((a, b) => {
+            let aValue = a[sortConfig.key];
+            let bValue = b[sortConfig.key];
+            
+            if (sortConfig.key === 'distance' || sortConfig.key === 'time') {
+              aValue = Number(aValue) || 0;
+              bValue = Number(bValue) || 0;
+            } else if (sortConfig.key === 'updateDate' || sortConfig.key === 'uploadTime') {
+              aValue = new Date(aValue).getTime() || 0;
+              bValue = new Date(bValue).getTime() || 0;
+            } else {
+              aValue = String(aValue || '');
+              bValue = String(bValue || '');
+            }
+
+            if (aValue < bValue) return sortConfig.direction === 'ascending' ? -1 : 1;
+            if (aValue > bValue) return sortConfig.direction === 'ascending' ? 1 : -1;
+            return 0;
+          });
+        }
+        
+        return result;
+      }, [records, filter, searchTerm, sportFilter, sortConfig]);
+
+      useEffect(() => {
+        if (window.lucide) {
+          setTimeout(() => window.lucide.createIcons(), 0);
+        }
+      }, [filteredRecords, activeTab]); // 加入 activeTab 確保切換分頁時 icon 正常渲染
+
+      const abnormalCount = records.filter(r => r.isTooFast).length;
+
+      return (
+        <div className="min-h-screen p-4 md:p-8">
+          <div className="max-w-6xl mx-auto space-y-6">
+            
+            {/* Header */}
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+              <div>
+                <h1 className="text-2xl font-bold text-gray-800 flex items-center gap-2">
+                  <i data-lucide="activity" className="text-blue-500"></i>
+                  運動紀錄資料面板
+                </h1>
+                <p className="text-gray-500 mt-1 text-sm">從 Google 試算表即時載入並呈現數據</p>
+              </div>
+              <button 
+                onClick={fetchData}
+                disabled={loading}
+                className="mt-4 md:mt-0 flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors shadow-sm disabled:opacity-50"
+              >
+                <i data-lucide="refresh-cw" className={loading ? "animate-spin" : ""}></i>
+                {loading ? '載入中...' : '重新整理'}
+              </button>
+            </div>
+
+            {/* Error Message */}
+            {error && (
+              <div className="bg-red-50 border-l-4 border-red-500 p-4 rounded-r-lg shadow-sm">
+                <div className="flex items-start">
+                  <div className="flex-shrink-0">
+                    <i data-lucide="alert-circle" className="text-red-500 mt-0.5"></i>
+                  </div>
+                  <div className="ml-3">
+                    <h3 className="text-sm font-medium text-red-800">資料讀取發生錯誤</h3>
+                    <div className="mt-2 text-sm text-red-700">
+                      <p>{error}</p>
+                      <ul className="list-disc pl-5 mt-2 space-y-1 text-xs">
+                        <li>請開啟 Google 表單，點擊右上角「共用」。</li>
+                        <li>將一般存取權限改為「知道連結的使用者皆可查看」。</li>
+                        <li>或者前往「檔案」>「共用」>「發布到網路」。</li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 分頁切換 (Tabs) */}
+            {!error && !loading && (
+              <div className="flex space-x-1 border-b border-gray-200">
+                <button 
+                  onClick={() => setActiveTab('analysis')} 
+                  className={`px-5 py-3 text-sm font-medium flex items-center gap-2 transition-colors duration-200 rounded-t-lg ${activeTab === 'analysis' ? 'border-b-2 border-blue-600 text-blue-600 bg-white' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
+                >
+                  <i data-lucide="shield-alert" className="w-4 h-4"></i>
+                  運動紀錄與異常分析
+                </button>
+                <button 
+                  onClick={() => setActiveTab('points')} 
+                  className={`px-5 py-3 text-sm font-medium flex items-center gap-2 transition-colors duration-200 rounded-t-lg ${activeTab === 'points' ? 'border-b-2 border-blue-600 text-blue-600 bg-white' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-50'}`}
+                >
+                  <i data-lucide="award" className="w-4 h-4"></i>
+                  積分紀錄總表(第二季)
+                </button>
+              </div>
+            )}
+
+            {/* ====== 分頁 1: 運動紀錄分析 ====== */}
+            {!error && activeTab === 'analysis' && (
+              <div className="space-y-6 animate-in fade-in duration-300">
+                {/* Statistics */}
+                {!loading && (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center justify-between">
+                      <div>
+                        <p className="text-sm font-medium text-gray-500">總紀錄筆數</p>
+                        <p className="text-3xl font-bold text-gray-800 mt-1">{records.length}</p>
+                      </div>
+                      <div className="p-3 bg-blue-50 text-blue-600 rounded-full">
+                        <i data-lucide="database"></i>
+                      </div>
+                    </div>
+                    
+                    <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center justify-between">
+                      <div>
+                        <p className="text-sm font-medium text-gray-500">正常紀錄</p>
+                        <p className="text-3xl font-bold text-green-600 mt-1">{records.length - abnormalCount}</p>
+                      </div>
+                      <div className="p-3 bg-green-50 text-green-600 rounded-full">
+                        <i data-lucide="check-circle"></i>
+                      </div>
+                    </div>
+
+                    <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center justify-between">
+                      <div>
+                        <p className="text-sm font-medium text-gray-500">異常 / 過快紀錄</p>
+                        <p className="text-3xl font-bold text-red-600 mt-1">{abnormalCount}</p>
+                      </div>
+                      <div className="p-3 bg-red-50 text-red-600 rounded-full">
+                        <i data-lucide="alert-triangle"></i>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Filter & Table */}
+                <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
+                  <div className="border-b border-gray-200 px-6 py-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                    <h2 className="text-lg font-semibold text-gray-800">運動數據明細</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input 
+                        type="text" 
+                        placeholder="搜尋 ID/姓名..." 
+                        className="border border-gray-300 rounded-full px-3 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 w-32 md:w-auto"
+                        value={searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                      />
+                      <select 
+                        className="border border-gray-300 rounded-full px-3 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
+                        value={sportFilter}
+                        onChange={(e) => setSportFilter(e.target.value)}
+                      >
+                        <option value="all">所有項目</option>
+                        {sportOptions.map(sport => <option key={sport} value={sport}>{sport}</option>)}
+                      </select>
+                      
+                      <select
+                        className="border border-gray-300 rounded-full px-3 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
+                        value={sortConfig.key ? `${sortConfig.key}-${sortConfig.direction}` : ''}
+                        onChange={(e) => {
+                          if (!e.target.value) {
+                            setSortConfig({ key: null, direction: 'ascending' });
+                            return;
+                          }
+                          const [key, direction] = e.target.value.split('-');
+                          setSortConfig({ key, direction });
+                        }}
+                      >
+                        <option value="">預設排序</option>
+                        <option value="updateDate-descending">更新日期 (新至舊)</option>
+                        <option value="updateDate-ascending">更新日期 (舊至新)</option>
+                        <option value="distance-descending">距離 (遠至近)</option>
+                        <option value="distance-ascending">距離 (近至遠)</option>
+                        <option value="time-descending">運動時間 (長至短)</option>
+                        <option value="time-ascending">運動時間 (短至長)</option>
+                      </select>
+
+                      <div className="w-px h-6 bg-gray-300 mx-1 hidden sm:block"></div>
+                      <button onClick={() => setFilter('all')} className={`px-3 py-1 text-sm rounded-full transition-colors ${filter === 'all' ? 'bg-gray-800 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>全部</button>
+                      <button onClick={() => setFilter('abnormal')} className={`px-3 py-1 text-sm rounded-full transition-colors ${filter === 'abnormal' ? 'bg-red-600 text-white' : 'bg-red-50 text-red-600 hover:bg-red-100'}`}>異常紀錄</button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-gray-50 text-gray-600 text-sm border-b border-gray-200">
+                          <th className="px-4 py-3 font-medium whitespace-nowrap cursor-pointer hover:bg-gray-200 transition-colors select-none" onClick={() => requestSort('updateDate')}>更新日期{getSortIndicator('updateDate')}</th>
+                          <th className="px-4 py-3 font-medium whitespace-nowrap cursor-pointer hover:bg-gray-200 transition-colors select-none" onClick={() => requestSort('name')}>ID{getSortIndicator('name')}</th>
+                          <th className="px-4 py-3 font-medium whitespace-nowrap cursor-pointer hover:bg-gray-200 transition-colors select-none" onClick={() => requestSort('realName')}>姓名{getSortIndicator('realName')}</th>
+                          <th className="px-4 py-3 font-medium whitespace-nowrap cursor-pointer hover:bg-gray-200 transition-colors select-none" onClick={() => requestSort('sport')}>項目{getSortIndicator('sport')}</th>
+                          <th className="px-4 py-3 font-medium text-right whitespace-nowrap cursor-pointer hover:bg-gray-200 transition-colors select-none" onClick={() => requestSort('distance')}>距離{getSortIndicator('distance')}</th>
+                          <th className="px-4 py-3 font-medium whitespace-nowrap cursor-pointer hover:bg-gray-200 transition-colors select-none" onClick={() => requestSort('uploadTime')}>手動上傳時間{getSortIndicator('uploadTime')}</th>
+                          <th className="px-4 py-3 font-medium text-right whitespace-nowrap cursor-pointer hover:bg-gray-200 transition-colors select-none" onClick={() => requestSort('time')}>運動時間{getSortIndicator('time')}</th>
+                          <th className="px-4 py-3 font-medium min-w-[150px] cursor-pointer hover:bg-gray-200 transition-colors select-none" onClick={() => requestSort('isTooFast')}>系統判定{getSortIndicator('isTooFast')}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {loading ? (
+                          <tr>
+                            <td colSpan="8" className="px-6 py-12 text-center text-gray-500">
+                              <div className="flex flex-col items-center justify-center space-y-3">
+                                <div className="loader ease-linear rounded-full border-4 border-t-4 border-gray-200 h-8 w-8"></div>
+                                <p>資料分析中...</p>
+                              </div>
+                            </td>
+                          </tr>
+                        ) : filteredRecords.length === 0 ? (
+                          <tr>
+                            <td colSpan="8" className="px-6 py-12 text-center text-gray-500">
+                              <i data-lucide="inbox" className="mx-auto h-12 w-12 text-gray-300 mb-3"></i>
+                              <p>無符合條件的紀錄</p>
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredRecords.map(record => (
+                            <tr key={record.id} className={`hover:bg-gray-50 transition-colors ${record.isTooFast ? 'bg-red-50/50' : ''}`}>
+                              <td className="px-4 py-4 text-gray-500 text-sm whitespace-nowrap">{record.updateDate}</td>
+                              <td className="px-4 py-4 font-medium text-gray-800 whitespace-nowrap">{record.name}</td>
+                              <td className="px-4 py-4 font-medium text-blue-700 whitespace-nowrap">{record.realName}</td>
+                              <td className="px-4 py-4 text-gray-600 whitespace-nowrap">
+                                  <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${getSportColorClass(record.sport)}`}>
+                                    {record.sport}
+                                  </span>
+                              </td>
+                              <td className="px-4 py-4 text-right text-gray-600 font-mono whitespace-nowrap">{record.distanceRaw}</td>
+                              <td className="px-4 py-4 text-gray-500 text-sm whitespace-nowrap">{record.uploadTime}</td>
+                              <td className="px-4 py-4 text-right text-gray-600 font-mono whitespace-nowrap">{record.timeRaw}</td>
+                              <td className="px-4 py-4 min-w-[150px]">
+                                {record.isTooFast ? (
+                                  <div className="flex flex-col">
+                                    <span className="inline-flex items-center gap-1 text-red-600 font-medium text-sm">
+                                      <i data-lucide="x-circle" className="w-4 h-4"></i>
+                                      標記異常
+                                    </span>
+                                    <span className="text-xs text-red-500 mt-1">{record.reason}</span>
+                                  </div>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-green-600 font-medium text-sm">
+                                    <i data-lucide="check-circle" className="w-4 h-4"></i>
+                                    正常
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ====== 分頁 2: 積分紀錄總表 ====== */}
+            {!error && activeTab === 'points' && (
+              <div className="animate-in fade-in duration-300">
+                <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden flex flex-col">
+                  <div className="border-b border-gray-200 px-6 py-4 flex-shrink-0">
+                    <h2 className="text-lg font-semibold text-gray-800">第二季積分總表</h2>
+                    <p className="text-sm text-gray-500 mt-1">此表單自動從「積分紀錄總表(第二季)」分頁擷取並美化呈現。支援上下、左右滑動檢視，並已凍結首列與首欄。</p>
+                  </div>
+                  
+                  <div className="overflow-auto max-h-[70vh] relative w-full">
+                    <table className="w-full text-left border-collapse min-w-max">
+                      <thead className="sticky top-0 z-20 shadow-sm">
+                        <tr className="bg-blue-100 text-blue-800 text-sm">
+                          {pointsHeaders.map((header, idx) => (
+                            <th key={idx} className={`px-4 py-3 font-bold border-b border-r border-blue-200 ${idx === 0 ? 'sticky left-0 bg-blue-100 z-30' : ''}`}>
+                              {header || ''}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-200 bg-white">
+                        {loading ? (
+                          <tr>
+                            <td colSpan={Math.max(pointsHeaders.length, 1)} className="px-6 py-12 text-center text-gray-500">
+                              <div className="flex flex-col items-center justify-center space-y-3">
+                                <div className="loader ease-linear rounded-full border-4 border-t-4 border-gray-200 h-8 w-8"></div>
+                                <p>資料載入中...</p>
+                              </div>
+                            </td>
+                          </tr>
+                        ) : pointsData.length === 0 ? (
+                          <tr>
+                            <td colSpan={Math.max(pointsHeaders.length, 1)} className="px-6 py-12 text-center text-gray-500">
+                              <i data-lucide="inbox" className="mx-auto h-12 w-12 text-gray-300 mb-3"></i>
+                              <p>查無積分資料</p>
+                            </td>
+                          </tr>
+                        ) : (
+                          pointsData.map((row, rowIdx) => (
+                            <tr key={rowIdx} className="group hover:bg-gray-50 transition-colors">
+                              {row.map((cell, cellIdx) => (
+                                <td 
+                                  key={cellIdx} 
+                                  className={`px-4 py-3 text-sm border-r border-gray-100 whitespace-nowrap ${
+                                    cellIdx === 0 
+                                      ? 'sticky left-0 bg-white group-hover:bg-gray-50 font-medium text-gray-800 z-10 border-r-2 border-r-gray-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.05)]' 
+                                      : 'text-gray-600'
+                                  }`}
+                                >
+                                  {cell || ''}
+                                </td>
+                              ))}
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+
+    // Initialize Lucide icons after rendering
+    setTimeout(() => {
+      if (window.lucide) {
+        window.lucide.createIcons();
+      }
+    }, 100);
+  </script>
+</body>
+</html>
