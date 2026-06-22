@@ -13,14 +13,22 @@
   <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
 
-  <!-- Babel（支援 JSX） -->
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <!-- Babel（支援 JSX）-->
+  <!-- 注意：務必鎖定版本，且鎖在 v7。
+       原本用未鎖版網址，CDN 自動升級到 Babel 8 後壞掉，原因有二：
+       1) Babel 8 預設不再自動套用 react preset；
+       2) Babel 8 的 react preset 預設改用 automatic runtime，會產生
+          `import "react/jsx-runtime"`，但本頁是 UMD 全域版 React（非模組），
+          瀏覽器一遇到 import 就報「Cannot use import statement outside a module」。
+       Babel 7 的 react preset 預設為 classic runtime（用全域 React.createElement），
+       與本頁的 UMD 載入方式相容。 -->
+  <script src="https://unpkg.com/@babel/standalone@7.29.7/babel.min.js"></script>
 
   <!-- PapaParse（CSV 解析） -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
 
-  <!-- Lucide Icons -->
-  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Lucide Icons（同樣鎖定版本，避免 @latest 自動升級造成相同破壞） -->
+  <script src="https://unpkg.com/lucide@1.21.0/dist/umd/lucide.min.js"></script>
 
   <style>
     body {
@@ -70,7 +78,8 @@
   <script src="./js/data.js"></script>
 
   <!-- 5. React 主元件（JSX，需 Babel 轉譯） -->
-  <script type="text/babel" src="./js/app.js"></script>
+  <!-- data-presets="react" 明確指定 JSX 轉譯，Babel 7/8 皆相容，不依賴會變動的預設行為 -->
+  <script type="text/babel" data-presets="react" src="./js/app.js"></script>
 
 </body>
 
